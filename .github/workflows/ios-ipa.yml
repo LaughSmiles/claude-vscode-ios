@@ -57,7 +57,14 @@ env:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: macos-26
+    # macOS 26 **Intel**(x64) runner：
+    #   - GitHub 已退役 macos-14 / macos-13；macos-26 自带 Xcode 26.6 + CocoaPods 1.17.0，
+    #     满足 DCloud iOS 离线 SDK 5.38 的 Xcode 26.0+ 要求
+    #   - 选 Intel 而非 arm64(macos-26/macos-latest)：官方 annotation 明确提示
+    #     "Due to capacity constraints, jobs targeting macOS **arm64** runners may
+    #      experience longer queue times" —— arm64 池容量紧张，Intel 池是独立容量
+    #   - SDK 的 21 个静态库均为 arm64 + x86_64 fat binary，Intel runner 可正常链接
+    runs-on: macos-26-intel
     timeout-minutes: 45
 
     steps:
