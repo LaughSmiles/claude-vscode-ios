@@ -1,0 +1,14 @@
+name: Probe3
+on:
+  workflow_dispatch:
+jobs:
+  m15:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - run: echo "macos-15 ok $(uname -m)"
+  ml:
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "macos-latest ok $(uname -m)"
