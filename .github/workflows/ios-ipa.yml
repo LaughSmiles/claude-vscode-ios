@@ -217,8 +217,13 @@ jobs:
         working-directory: build/ios-app/HBuilder-Hello
         run: |
           set -euo pipefail
+          # CocoaPods 依 Podfile 里的 `project 'HBuilder-Hello.xcodeproj'` 生成
+          # 同级的 HBuilder-Hello.xcworkspace（不是 project.xcworkspace）
+          WORKSPACE="HBuilder-Hello.xcworkspace"
+          test -d "$WORKSPACE" || {
+            echo "::error::未找到 $WORKSPACE"; ls -la; exit 1; }
           xcodebuild \
-            -workspace project.xcworkspace \
+            -workspace "$WORKSPACE" \
             -scheme HBuilder \
             -configuration Release \
             -sdk iphoneos \
