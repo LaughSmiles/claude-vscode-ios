@@ -44,6 +44,9 @@ concurrency:
   group: ios-ipa-${{ github.run_id }}
   cancel-in-progress: false
 
+permissions:
+  contents: write   # 需要创建/覆盖 Release asset（发布 IPA）
+
 env:
   # ---- 离线 SDK（GitHub Release asset）----
   SDK_RELEASE_TAG: 'offline-sdk-ios-5.38'
