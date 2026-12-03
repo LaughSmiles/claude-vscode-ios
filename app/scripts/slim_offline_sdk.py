@@ -82,34 +82,88 @@ def parse_podfile_subspecs(podfile_path):
     return subs
 
 
-def parse_podspec_libs(podspec_path):
+def parse_podspec_blocks(podspec_path):
     """
-    解析 uniapp.podspec，返回 {subspec_name: [vendored_library 文件名...]}
-    只关心 vendored_libraries。
+    解析 uniapp.podspec 的 subspec 块。
+
+    返回 {subspec_name: block_text}。
+
+    注意：不能用简单的正则 `.*?\n\s*end` —— 因为
+        ss.vendored_libraries = lib.call(
+          'a.a', 'b.a'          <- 跨行
+        )
+    这类跨行调用会让行级正则漏掉文件。这里按「行 + 缩进」扫描：
+    `s.subspec 'X' do |ss|` 起始，块体到缩进相同的 `end` 结束。
     """
     with open(podspec_path, "r", encoding="utf-8", errors="replace") as f:
-        content = f.read()
+        lines = f.readlines()
 
-    result = {}
-    # 逐个 subspec 块解析
-    for m in re.finditer(
-        r"s\.subspec\s+['\"]([^'\"]+)['\"]\s+do\s*\|ss\|(.*?)\n\s*end",
-        content,
-        re.S,
-    ):
-        name = m.group(1)
-        block = m.group(2)
-        libs = []
-        vm = re.search(r"ss\.vendored_libraries\s*=\s*(.*)", block)
-        if vm:
-            raw = vm.group(1)
-            # lib.call('a.a', 'b.a') → 取所有引号里的文件名
-            libs += re.findall(r"['\"]([^'\"]+\.(?:a|framework))['\"]", raw)
-            # lib.call('x') 单参数
-            if not libs:
-                libs += re.findall(r"lib\.call\(\s*['\"]([^'\"]+)['\"]\s*\)", raw)
-        result[name] = libs
-    return result
+    blocks = {}
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)s\.subspec\s+['\"]([^'\"]+)['\"]\s+do\s*\|ss\|", lines[i])
+        if not m:
+            i += 1
+            continue
+        indent = len(m.group(1))
+        name = m.group(2)
+        body = []
+        j = i + 1
+        while j < len(lines):
+            ln = lines[j]
+            stripped = ln.strip()
+            # 块结束：缩进 <= indent 且是 end
+            if stripped == "end" and (len(ln) - len(ln.lstrip())) <= indent:
+                break
+            body.append(ln)
+            j += 1
+        blocks[name] = "".join(body)
+        i = j + 1
+    return blocks
+
+
+def parse_podspec_assets(podspec_path, enabled):
+    """
+    从启用的 subspec 中提取需要的文件。
+
+    返回 (libs, frameworks, resources)：
+      libs       —— SDK/Libs/ 下的 .a（vendored_libraries）
+      frameworks —— SDK/Libs/ 下的 .framework / .xcframework（vendored_frameworks）
+      resources  —— SDK/Bundles/ 下的资源（vendored resources）
+
+    podspec 里通过 lambda 定义：
+      lib = ->(*names) { names.flatten.map { |name| "SDK/Libs/#{name}" } }
+      res = ->(*names) { names.flatten.map { |name| "SDK/Bundles/#{name}" } }
+    """
+    blocks = parse_podspec_blocks(podspec_path)
+    libs, frameworks, resources = [], [], []
+
+    for name in enabled:
+        block = blocks.get(name)
+        if block is None:
+            continue
+        # lib.call( ... ) —— 跨行
+        for m in re.finditer(r"lib\.call\((.*?)\)", block, re.S):
+            for fn in re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)):
+                if fn.endswith(".a"):
+                    libs.append(fn)
+                elif fn.endswith(".framework") or fn.endswith(".xcframework"):
+                    frameworks.append(fn)
+        # res.call( ... )
+        for m in re.finditer(r"res\.call\((.*?)\)", block, re.S):
+            resources += re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
+        # 直接写成字符串路径的资源，如 ['SDK/PrivacyInfo.xcprivacy']
+        resources += re.findall(r"['\"](SDK/[^'\"]+)['\"]", block)
+
+    def uniq(seq):
+        seen, out = set(), []
+        for x in seq:
+            if x not in seen:
+                seen.add(x)
+                out.append(x)
+        return out
+
+    return uniq(libs), uniq(frameworks), uniq(resources)
 
 
 def sanitize_names(root):
@@ -199,14 +253,12 @@ def main():
     if extra:
         info(f"追加模块后共 {len(enabled)} 个: {', '.join(enabled)}")
 
-    podspec_map = parse_podspec_libs(podspec)
-    needed_libs = []
-    for s in enabled:
-        needed_libs.extend(podspec_map.get(s, []))
-    # 去重保序
-    seen = set()
-    needed_libs = [x for x in needed_libs if not (x in seen or seen.add(x))]
-    info(f"需要链接的库 {len(needed_libs)} 个")
+    podspec_map = parse_podspec_assets(podspec, enabled)
+    needed_libs = podspec_map[0]
+    needed_frameworks = podspec_map[1]
+    needed_resources = podspec_map[2]
+    info(f"需要链接: {len(needed_libs)} 个 .a, {len(needed_frameworks)} 个 framework, "
+         f"{len(needed_resources)} 个资源")
 
     # ---- 2. 准备输出目录 ----
     if os.path.isdir(out):
@@ -226,6 +278,14 @@ def main():
         else:
             shutil.copy2(s, d)
     ok("已拷贝 HBuilder-Hello/（工程、Podfile、scripts）")
+
+    # 拷贝 SDK 根目录的 uniapp.podspec（Podfile 里 pod 'uniapp', :path => '..' 引用它）
+    # 以及 license.md（podspec 的 s.license = { :file => 'license.md' }）
+    for f in ("uniapp.podspec", "license.md", "readme.txt"):
+        sp = os.path.join(src, f)
+        if os.path.isfile(sp):
+            shutil.copy2(sp, os.path.join(out, f))
+    ok("已拷贝 uniapp.podspec / license.md（Podfile 本地 pod 依赖）")
 
     # 拷贝 SDK/inc（头文件，不大但必须）
     out_sdk = os.path.join(out, "SDK")
@@ -257,12 +317,18 @@ def main():
     if os.path.isfile(cx):
         shutil.copy2(cx, os.path.join(out_sdk, "control.xml"))
 
-    # ---- 3. 只拷贝需要的库 ----
+    # 拷贝 SDK/PrivacyInfo.xcprivacy（Core subspec 的 resources 里显式引用）
+    priv = os.path.join(sdk_dir, "PrivacyInfo.xcprivacy")
+    if os.path.isfile(priv):
+        shutil.copy2(priv, os.path.join(out_sdk, "PrivacyInfo.xcprivacy"))
+        ok("已拷贝 SDK/PrivacyInfo.xcprivacy")
+
+    # ---- 3. 只拷贝需要的库与 framework ----
     libs_src = os.path.join(sdk_dir, "Libs")
     libs_dst = os.path.join(out_sdk, "Libs")
     os.makedirs(libs_dst, exist_ok=True)
     copied, missing = 0, []
-    for lib in needed_libs:
+    for lib in needed_libs + needed_frameworks:
         sp = os.path.join(libs_src, lib)
         if os.path.exists(sp):
             if os.path.isdir(sp):
@@ -272,11 +338,11 @@ def main():
             copied += 1
         else:
             missing.append(lib)
-    ok(f"已拷贝 {copied} 个库到 SDK/Libs/（原 {len(os.listdir(libs_src))} 个）")
+    ok(f"已拷贝 {copied} 个库/framework 到 SDK/Libs/（原 {len(os.listdir(libs_src))} 个）")
     if missing:
-        warn(f"未找到 {len(missing)} 个库: {', '.join(missing[:6])}")
+        warn(f"未找到 {len(missing)} 个库/framework: {', '.join(missing[:6])}")
 
-    # ---- 4. 改写 Podfile：启用额外模块 ----
+    # ---- 4. 改写 Podfile：启用额外模块 + 换成 CDN 源 ----
     out_podfile = os.path.join(out_hello, "Podfile")
     with open(out_podfile, "r", encoding="utf-8", errors="replace") as f:
         pf = f.read()
@@ -288,6 +354,19 @@ def main():
             pf,
             flags=re.M,
         )
+
+    # CocoaPods 官方 git 源（github.com/CocoaPods/Specs.git）需要 clone 整个仓库，
+    # 在 CI 里会卡好几分钟。换成官方 CDN 源即可（我们只用本地 pod，实际不依赖任何远程 spec）。
+    if "cdn.cocoapods.org" not in pf:
+        pf = pf.replace(
+            "source 'https://github.com/CocoaPods/Specs.git'",
+            "source 'https://cdn.cocoapods.org/'",
+        )
+        # volcengine 私有源只在其 pod 被引用时才需要，本工程未启用任何第三方 pod
+        pf = re.sub(r"^\s*source\s+'https://github\.com/volcengine/volcengine-specs\.git'\s*\n",
+                    "", pf, flags=re.M)
+        ok("Podfile 源已切换到 CocoaPods CDN（避免 clone 整个 Specs 仓库）")
+
     with open(out_podfile, "w", encoding="utf-8") as f:
         f.write(pf)
     if extra:
