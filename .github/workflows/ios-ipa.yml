@@ -286,3 +286,27 @@ jobs:
             build/*.ipa
           if-no-files-found: error
           retention-days: 30
+
+      # Release 交付：Actions artifact 有账户级存储/egress 限制，
+      # 且用户直接浏览器下载更方便。固定 tag + --clobber 每次覆盖。
+      - name: Upload IPA to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          IPA=$(ls "$GITHUB_WORKSPACE/build/"*.ipa | head -1)
+          TAG="latest-ipa"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" --clobber
+          else
+            gh release create "$TAG" "$IPA" \
+              --title "Claude VSCode unsigned IPA (TrollStore)" \
+              --notes "由 GitHub Actions 自动生成。
+
+Bundle ID : com.claudecode.vscode
+AppKey    : 见仓库 secret DCLOUD_APPKEY
+安装方式  : TrollStore（iOS 16.2 / Dopamine 越狱 / iPhone 12 mini 可用）
+未签名    : 是（TrollStore 伪签名，永久有效）"
+          fi
+          echo "已发布到 Release: $TAG"
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)  \(.size/1048576|tostring)MB"'
