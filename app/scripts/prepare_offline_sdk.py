@@ -148,6 +148,58 @@ def find_icon_dir(work_root):
 
 
 # ---------------------------------------------------------------------------
+# iOS AppIcon.appiconset 定义
+# ---------------------------------------------------------------------------
+
+# (idiom, scale, size, 输出文件名, uni-app res/icons 里的源尺寸)
+APP_ICON_ENTRIES = [
+    ("iphone", "2x", "20x20", "icon-20@2x.png", "40x40"),
+    ("iphone", "3x", "20x20", "icon-20@3x.png", "60x60"),
+    ("iphone", "2x", "29x29", "icon-29@2x.png", "58x58"),
+    ("iphone", "3x", "29x29", "icon-29@3x.png", "87x87"),
+    ("iphone", "2x", "40x40", "icon-40@2x.png", "80x80"),
+    ("iphone", "3x", "40x40", "icon-40@3x.png", "120x120"),
+    ("iphone", "2x", "60x60", "icon-60@2x.png", "120x120"),
+    ("iphone", "3x", "60x60", "icon-60@3x.png", "180x180"),
+    ("ipad", "1x", "20x20", "icon-20.png", "20x20"),
+    ("ipad", "2x", "20x20", "icon-20@2x.png", "40x40"),
+    ("ipad", "1x", "29x29", "icon-29.png", "29x29"),
+    ("ipad", "2x", "29x29", "icon-29@2x.png", "58x58"),
+    ("ipad", "1x", "40x40", "icon-40.png", "40x40"),
+    ("ipad", "2x", "40x40", "icon-40@2x.png", "80x80"),
+    ("ipad", "1x", "76x76", "icon-76.png", "76x76"),
+    ("ipad", "2x", "76x76", "icon-76@2x.png", "152x152"),
+    ("ipad", "2x", "83.5x83.5", "icon-83.5@2x.png", "167x167"),
+    ("ios-marketing", "1x", "1024x1024", "icon-1024.png", "1024x1024"),
+]
+
+
+def _appicon_contents_json():
+    """生成标准 AppIcon.appiconset/Contents.json"""
+    images = []
+    for idiom, scale, size, filename, _src in APP_ICON_ENTRIES:
+        images.append(
+            "    {\n"
+            '      "filename" : "%s",\n'
+            '      "idiom" : "%s",\n'
+            '      "scale" : "%s",\n'
+            '      "size" : "%s"\n'
+            "    }" % (filename, idiom, scale, size)
+        )
+    return (
+        "{\n"
+        '  "images" : [\n'
+        + ",\n".join(images)
+        + "\n  ],\n"
+        '  "info" : {\n'
+        '    "author" : "xcode",\n'
+        '    "version" : 1\n'
+        "  }\n"
+        "}\n"
+    )
+
+
+# ---------------------------------------------------------------------------
 # 五步改造
 # ---------------------------------------------------------------------------
 
@@ -333,68 +385,72 @@ def step4_pbxproj(work_root, bundle, version, build):
 
 
 def step5_icons(work_root, icons_dir):
-    """5. 图标 → icon/iconNN.png (5.38) 或 Assets.xcassets (老版本)"""
+    """
+    5. 安装应用图标。
+
+    DCloud SDK 的 `HBuilder/Images.xcassets/AppIcon.appiconset` 是**空目录**，
+    而 pbxproj 里 `ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon`，
+    所以 xcodebuild 会报：
+        None of the input catalogs contained a matching stickers icon set,
+        app icon set, or icon stack named "AppIcon".
+
+    这里负责：
+      1. 写 AppIcon.appiconset/Contents.json
+      2. 按尺寸拷入图标 PNG
+      3. 顺带更新老式 icon/iconNN.png（部分 SDK 版本仍引用）
+    """
     if not os.path.isdir(icons_dir):
         warn(f"图标目录不存在，跳过: {icons_dir}")
         return
 
-    icon_dir, kind = find_icon_dir(work_root)
-    if not icon_dir:
-        warn("未找到 icon 目录或 Assets.xcassets，跳过图标")
-        return
+    # ---- asset catalog 里的 AppIcon ----
+    catalogs = glob.glob(os.path.join(work_root, "**", "*.xcassets"), recursive=True)
+    catalogs = [c for c in catalogs if "Pods" not in c and "UTSPlugins-Sample" not in c]
+    if not catalogs:
+        warn("未找到 .xcassets，跳过 asset catalog 图标")
+    else:
+        for cat in catalogs:
+            appiconset = os.path.join(cat, "AppIcon.appiconset")
+            os.makedirs(appiconset, exist_ok=True)
 
-    if kind == "dir":
-        # 5.38: icon/iconNN.png —— 尺寸直接编码在文件名里
-        # uni-app res/icons 命名: 1024x1024.png → icon1024.png
-        mapping = {
-            "1024x1024": "icon1024.png",
-            "120x120": "icon120.png",
-            "180x180": "icon180.png",
-            "76x76": "icon76.png",
-            "152x152": "icon152.png",
-            "167x167": "icon167.png",
-            "40x40": "icon40.png",
-            "60x60": "icon60.png",
-            "29x29": "icon29.png",
-            "58x58": "icon58.png",
-            "20x20": "icon20.png",
-        }
-        copied = 0
-        for src_name, dest_name in mapping.items():
-            src = os.path.join(icons_dir, f"{src_name}.png")
-            dest = os.path.join(icon_dir, dest_name)
+            with open(os.path.join(appiconset, "Contents.json"), "w", encoding="utf-8") as f:
+                f.write(_appicon_contents_json())
+
+            copied, missing = 0, []
+            for _idiom, _scale, _size, out_name, src_size in APP_ICON_ENTRIES:
+                src = os.path.join(icons_dir, f"{src_size}.png")
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(appiconset, out_name))
+                    copied += 1
+                else:
+                    missing.append(src_size)
+            rel = os.path.relpath(appiconset, work_root)
+            ok(f"AppIcon.appiconset 已填充 {copied} 个图标 → {rel}")
+            if missing:
+                warn(f"缺少源图标尺寸: {', '.join(sorted(set(missing)))}")
+
+    # ---- 老式 icon/iconNN.png ----
+    icon_dirs = glob.glob(os.path.join(work_root, "**", "icon"), recursive=True)
+    icon_dirs = [d for d in icon_dirs if os.path.isdir(d)
+                 and "Pods" not in d and "UTSPlugins-Sample" not in d]
+    legacy = {
+        "1024x1024": "icon1024.png", "120x120": "icon120.png",
+        "180x180": "icon180.png", "76x76": "icon76.png",
+        "152x152": "icon152.png", "167x167": "icon167.png",
+        "40x40": "icon40.png", "60x60": "icon60.png",
+        "29x29": "icon29.png", "58x58": "icon58.png",
+        "20x20": "icon20.png",
+    }
+    for icon_dir in icon_dirs:
+        n = 0
+        for src_size, out_name in legacy.items():
+            src = os.path.join(icons_dir, f"{src_size}.png")
+            dest = os.path.join(icon_dir, out_name)
             if os.path.isfile(src) and os.path.isfile(dest):
                 shutil.copy2(src, dest)
-                copied += 1
-        if copied:
-            ok(f"图标已替换 {copied} 个尺寸 → {os.path.basename(icon_dir)}/")
-        else:
-            warn("未匹配到图标（源目录里文件名不是 <尺寸>.png，或目标 icon 目录缺文件）")
-    else:
-        # 老版本 xcassets
-        mapping = {
-            "1024x1024": "AppIcon.appiconset",
-            "120x120": "AppIcon-60@2x.appiconset",
-            "180x180": "AppIcon-60@3x.appiconset",
-            "76x76": "AppIcon-76.appiconset",
-            "152x152": "AppIcon-76@2x.appiconset",
-            "167x167": "AppIcon-83.5@2x.appiconset",
-            "40x40": "AppIcon-40.appiconset",
-            "60x60": "AppIcon-60.appiconset",
-            "29x29": "AppIcon-29.appiconset",
-            "58x58": "AppIcon-29@2x.appiconset",
-            "20x20": "AppIcon-20.appiconset",
-        }
-        copied = 0
-        for src_name, dest_set in mapping.items():
-            src = os.path.join(icons_dir, f"{src_name}.png")
-            dest_dir = os.path.join(icon_dir, dest_set)
-            if not os.path.isfile(src) or not os.path.isdir(dest_dir):
-                continue
-            shutil.copy2(src, os.path.join(dest_dir, "icon.png"))
-            copied += 1
-        if copied:
-            ok(f"图标已安装 {copied} 个尺寸 → {os.path.basename(icon_dir)}")
+                n += 1
+        if n:
+            ok(f"已替换 {n} 个老式图标 → {os.path.relpath(icon_dir, work_root)}/")
 
 
 def main():
