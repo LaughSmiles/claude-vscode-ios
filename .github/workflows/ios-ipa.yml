@@ -301,12 +301,15 @@ jobs:
           else
             gh release create "$TAG" "$IPA" \
               --title "Claude VSCode unsigned IPA (TrollStore)" \
-              --notes "由 GitHub Actions 自动生成。
+              --notes "$(cat <<'EOF'
+由 GitHub Actions 自动生成。
 
 Bundle ID : com.claudecode.vscode
 AppKey    : 见仓库 secret DCLOUD_APPKEY
 安装方式  : TrollStore（iOS 16.2 / Dopamine 越狱 / iPhone 12 mini 可用）
-未签名    : 是（TrollStore 伪签名，永久有效）"
+未签名    : 是（TrollStore 伪签名，永久有效）
+EOF
+)"
           fi
           echo "已发布到 Release: $TAG"
           gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)  \(.size/1048576|tostring)MB"'
