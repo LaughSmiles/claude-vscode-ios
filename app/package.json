@@ -1,0 +1,32 @@
+{
+  "name": "claude-code-mobile-bridge-uniapp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "扫码连接桌面 VSCode 端 Claude Code 手机桥 (mobile-bridge) —— uni-app Vue3",
+  "scripts": {
+    "dev:app": "cross-env UNI_INPUT_DIR=. VITE_ROOT_DIR=. uni -p app",
+    "dev:app-android": "cross-env UNI_INPUT_DIR=. VITE_ROOT_DIR=. uni -p app-android",
+    "dev:app-ios": "cross-env UNI_INPUT_DIR=. VITE_ROOT_DIR=. uni -p app-ios",
+    "dev:h5": "cross-env UNI_INPUT_DIR=. VITE_ROOT_DIR=. uni",
+    "build:app": "cross-env UNI_INPUT_DIR=. VITE_ROOT_DIR=. uni build -p app",
+    "build:app-plus": "cross-env UNI_INPUT_DIR=. VITE_ROOT_DIR=. uni build -p app",
+    "build:h5": "cross-env UNI_INPUT_DIR=. VITE_ROOT_DIR=. uni build",
+    "build:mp-weixin": "cross-env UNI_INPUT_DIR=. VITE_ROOT_DIR=. uni build -p mp-weixin"
+  },
+  "dependencies": {
+    "@dcloudio/uni-app": "3.0.0-5030420261029002",
+    "@dcloudio/uni-app-plus": "3.0.0-5030420261029002",
+    "@dcloudio/uni-components": "3.0.0-5030420261029002",
+    "@dcloudio/uni-h5": "3.0.0-5030420261029002",
+    "vue": "^3.4.21"
+  },
+  "devDependencies": {
+    "@dcloudio/uni-cli-shared": "3.0.0-5030420261029002",
+    "@dcloudio/vite-plugin-uni": "3.0.0-5030420261029002",
+    "cross-env": "^7.0.3",
+    "vite": "5.2.8"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

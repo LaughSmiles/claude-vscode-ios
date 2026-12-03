@@ -1,0 +1,11 @@
+# Node
+node_modules/
+app/dist/
+app/package-lock.json
+
+# Python
+__pycache__/
+*.pyc
+
+# CI 输出
+build/

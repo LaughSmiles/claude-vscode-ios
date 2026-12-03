@@ -1,0 +1,34 @@
+{
+  "pages": [
+    {
+      "path": "pages/connect/connect",
+      "style": {
+        "navigationBarTitleText": "Claude Code 手机桥"
+      }
+    },
+    {
+      "path": "pages/webview/webview",
+      "style": {
+        "navigationBarTitleText": "Claude Code",
+        "disableSwipeBack": true,
+        "app-plus": {
+          "bounce": "none",
+          "titleNView": false,
+          "popGesture": "none"
+        },
+        "h5": {
+          "titleNView": false
+        }
+      }
+    }
+  ],
+  "globalStyle": {
+    "navigationBarTextStyle": "white",
+    "navigationBarTitleText": "Claude Code 手机桥",
+    "navigationBarBackgroundColor": "#0d1117",
+    "backgroundColor": "#0d1117",
+    "app-plus": {
+      "background": "#0d1117"
+    }
+  }
+}

@@ -1,0 +1,271 @@
+name: Build iOS IPA (unsigned, TrollStore)
+
+# ============================================================================
+#  DCloud uni-app (Vue3) → iOS 离线 SDK → xcodebuild → unsigned IPA
+#
+#  设计要点：
+#   1. 完全零证书：xcodebuild 用 CODE_SIGNING_ALLOWED=NO 产出未签名 .app
+#   2. 产物用 TrollStore 安装（伪签名，永久有效，不受 7 天证书限制）
+#   3. iOS 离线 SDK 官方只提供网盘下载，故通过本仓库 Release asset 分发：
+#      首次需手动上传 SDK（见 app/docs/ios-offline-build.md 的「一次性准备」）
+#   4. 编译器版本 5.34 / SDK 运行时 5.36.0 —— 编译器低于运行时，方向安全，
+#      且 manifest.json 已设 compatible.ignoreVersion=true 屏蔽版本提示框
+#   5. SDK 是 CocoaPods 工程，必须先 pod install（runner 已预装 CocoaPods）
+#   6. runner 用 macos-26（Xcode 26.6 + arm64）：
+#      - macos-14 / macos-13 已被 GitHub 退役
+#      - 私有仓库的 macOS runner 需扣 $12/月额度，无付款方式会挂起
+#        → 因此本仓库设为 public，标准 runner 对公开仓库免费无限
+#
+#  手动触发：Actions → Build iOS IPA → Run workflow
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'Bundle Identifier（留空则用仓库变量 BUNDLE_ID）'
+        required: false
+        type: string
+      app_key:
+        description: 'DCloud 离线 AppKey（留空则用仓库 secret DCLOUD_APPKEY）'
+        required: false
+        type: string
+  push:
+    paths:
+      - 'app/**'
+      - '.github/workflows/ios-ipa.yml'
+  pull_request:
+    paths:
+      - 'app/**'
+      - '.github/workflows/ios-ipa.yml'
+
+concurrency:
+  # 用 run id 做组名，避免 push 与 workflow_dispatch 互相取消
+  group: ios-ipa-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  # ---- 离线 SDK（GitHub Release asset）----
+  SDK_RELEASE_TAG: 'offline-sdk-ios-5.38'
+  SDK_ASSET_NAME: 'HBuilder-Hello-iOS-5.38-slim.zip'
+  # ---- uni-app appid（与 manifest.json 的 appid 一致）----
+  UNI_APPID: '__UNI__BA9311F'
+  APP_NAME: 'Claude VSCode'
+  APP_VERSION: '1.0.0'
+  APP_BUILD: '100'
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve parameters
+        id: params
+        env:
+          IN_BUNDLE: ${{ inputs.bundle_id }}
+          IN_APPKEY: ${{ inputs.app_key }}
+          VAR_BUNDLE: ${{ vars.BUNDLE_ID }}
+          SECRET_APPKEY: ${{ secrets.DCLOUD_APPKEY }}
+        run: |
+          BUNDLE="${IN_BUNDLE:-$VAR_BUNDLE}"
+          APPKEY="${IN_APPKEY:-$SECRET_APPKEY}"
+          if [ -z "$BUNDLE" ] || [ -z "$APPKEY" ]; then
+            echo "::error::缺少 Bundle ID 或 DCloud AppKey"
+            echo "::error::请在仓库 Settings → Secrets and variables → Actions 中添加:"
+            echo "::error::  variable BUNDLE_ID     (例: com.claudecode.vscode)"
+            echo "::error::  secret  DCLOUD_APPKEY (https://dev.dcloud.net.cn/ 申请离线打包 AppKey)"
+            exit 1
+          fi
+          echo "bundle_id=$BUNDLE" >> "$GITHUB_OUTPUT"
+          echo "app_key=$APPKEY" >> "$GITHUB_OUTPUT"
+          echo "Bundle ID : $BUNDLE"
+          echo "AppKey    : (已设置, ${#APPKEY} 字符)"
+
+      # ------------------------------------------------------------------
+      # 1. 拉取 iOS 离线 SDK
+      # ------------------------------------------------------------------
+      - name: Download iOS offline SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/offline-sdk"
+          echo "从 Release [$SDK_RELEASE_TAG] 下载 $SDK_ASSET_NAME ..."
+          gh release download "$SDK_RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$SDK_ASSET_NAME" \
+            --dir "$HOME/offline-sdk" \
+            --clobber
+          ls -la "$HOME/offline-sdk"
+          unzip -q "$HOME/offline-sdk/$SDK_ASSET_NAME" -d "$HOME/offline-sdk/extracted"
+          echo "--- 解压结果 ---"
+          ls -la "$HOME/offline-sdk/extracted"
+
+      - name: Verify SDK layout
+        run: |
+          set -euo pipefail
+          SDK="$HOME/offline-sdk/extracted"
+          for d in HBuilder-Hello SDK; do
+            if [ ! -d "$SDK/$d" ]; then
+              echo "::error::SDK 结构异常，缺少目录: $d"
+              ls -la "$SDK"
+              exit 1
+            fi
+          done
+          test -d "$SDK/HBuilder-Hello/HBuilder-Hello.xcodeproj" || {
+            echo "::error::缺少 HBuilder-Hello.xcodeproj"; exit 1; }
+          test -f "$SDK/HBuilder-Hello/HBuilder-Hello/HBuilder-Hello-Info.plist" || {
+            echo "::error::缺少 HBuilder-Hello-Info.plist"; exit 1; }
+          echo "SDK 目录结构校验通过"
+
+      # ------------------------------------------------------------------
+      # 2. 安装 Node 并编译 uni-app 资源
+      # ------------------------------------------------------------------
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        working-directory: app
+        run: |
+          npm ci --no-audit --no-fund || {
+            echo "::warning::npm ci 失败（可能缺 package-lock.json），回退到 npm install"
+            npm install --no-audit --no-fund
+          }
+
+      - name: Build app-plus resources
+        working-directory: app
+        run: |
+          set -euo pipefail
+          npm run build:app-plus
+          RES="dist/build/app"
+          echo "--- 编译产物 ---"
+          ls -la "$RES"
+          test -f "$RES/app-service.js"
+          test -f "$RES/manifest.json"
+          test -f "$RES/app-config.js"
+          echo "appid           : $(python3 -c "import json;print(json.load(open('$RES/manifest.json'))['id'])")"
+          echo "compilerVersion : $(python3 -c "import json;print(json.load(open('$RES/manifest.json'))['plus']['uni-app']['compilerVersion'])")"
+
+      # ------------------------------------------------------------------
+      # 3. 改造离线 SDK 工程
+      # ------------------------------------------------------------------
+      - name: Prepare offline SDK project
+        working-directory: app
+        env:
+          BUNDLE_ID: ${{ steps.params.outputs.bundle_id }}
+          APP_KEY: ${{ steps.params.outputs.app_key }}
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_offline_sdk.py \
+            --sdk "$HOME/offline-sdk/extracted" \
+            --appid "$UNI_APPID" \
+            --appkey "$APP_KEY" \
+            --bundle "$BUNDLE_ID" \
+            --name "$APP_NAME" \
+            --version "$APP_VERSION" \
+            --build "$APP_BUILD" \
+            --resources "dist/build/app" \
+            --icons "$GITHUB_WORKSPACE/app/res-icons" \
+            --out "$GITHUB_WORKSPACE/build/ios-app"
+
+      # ------------------------------------------------------------------
+      # 4. CocoaPods 安装（SDK 是 Pod 工程）
+      # ------------------------------------------------------------------
+      - name: Setup CocoaPods
+        run: |
+          set -euo pipefail
+          pod --version || {
+            echo "::warning::runner 未预装 CocoaPods，改为 gem 安装"
+            sudo gem install cocoapods --no-document
+            pod --version
+          }
+
+      - name: pod install
+        working-directory: build/ios-app/HBuilder-Hello
+        run: |
+          set -euo pipefail
+          ls -la ..
+          pod install --repo-update
+          echo "--- workspace ---"
+          ls -la
+
+      # ------------------------------------------------------------------
+      # 5. xcodebuild 产出未签名 .app
+      # ------------------------------------------------------------------
+      - name: Build with xcodebuild (unsigned)
+        working-directory: build/ios-app/HBuilder-Hello
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -workspace project.xcworkspace \
+            -scheme HBuilder \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/build/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$GITHUB_WORKSPACE/build/DerivedData/Build/Products/Release-iphoneos"
+          echo "--- 产物目录 ---"
+          ls -la "$APP_PATH"
+          APP_DIR=$(find "$APP_PATH" -maxdepth 1 -name '*.app' -type d | head -1)
+          if [ -z "$APP_DIR" ]; then
+            echo "::error::未找到 .app 产物"
+            exit 1
+          fi
+          echo "App: $APP_DIR"
+
+          STAGE="$GITHUB_WORKSPACE/build/ipa-staging"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP_DIR" "$STAGE/Payload/"
+
+          cd "$STAGE"
+          zip -qry "$GITHUB_WORKSPACE/build/${APP_NAME// /_}-unsigned.ipa" Payload
+          cd "$GITHUB_WORKSPACE"
+
+          ls -la "$GITHUB_WORKSPACE/build/"*.ipa
+          echo "IPA 已生成"
+
+      # ------------------------------------------------------------------
+      # 6. 校验 + 上传
+      # ------------------------------------------------------------------
+      - name: Inspect IPA
+        run: |
+          set -euo pipefail
+          IPA=$(ls "$GITHUB_WORKSPACE/build/"*.ipa | head -1)
+          echo "IPA: $IPA"
+          echo "大小: $(du -h "$IPA" | cut -f1)"
+          APP_DIR=$(find "$GITHUB_WORKSPACE/build/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -type d | head -1)
+          echo "--- Info.plist 校验 ---"
+          for key in CFBundleIdentifier CFBundleDisplayName dcloud_appkey CFBundleShortVersionString CFBundleVersion; do
+            printf '%-28s = ' "$key"
+            /usr/libexec/PlistBuddy -c "Print :$key" "$APP_DIR/Info.plist" 2>/dev/null || echo "(缺失)"
+          done
+          echo "--- App 资源校验 ---"
+          test -d "$APP_DIR/Pandora/apps/$UNI_APPID" && echo "Pandora/apps/$UNI_APPID 存在 ✅" || echo "::error::App 资源缺失"
+          ls "$APP_DIR/Pandora/apps/"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          path: |
+            build/*.ipa
+          if-no-files-found: error
+          retention-days: 30
