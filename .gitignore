@@ -1,7 +1,6 @@
 # Node
 node_modules/
 app/dist/
-app/package-lock.json
 
 # Python
 __pycache__/

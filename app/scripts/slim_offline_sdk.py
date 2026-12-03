@@ -26,6 +26,7 @@
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -109,6 +110,37 @@ def parse_podspec_libs(podspec_path):
                 libs += re.findall(r"lib\.call\(\s*['\"]([^'\"]+)['\"]\s*\)", raw)
         result[name] = libs
     return result
+
+
+def sanitize_names(root):
+    """
+    把非 ASCII 文件名重命名为 ASCII。
+
+    背景：DCloud SDK 里带中文名的文件（如「uni-app本地Pod模块使用说明.md」）
+    在跨平台打包/解压时容易出编码问题（Windows Compress-Archive 不设 UTF-8 标志位，
+    macOS unzip 会乱码并报 write error）。构建用不到这些 .md 文档，
+    统一改成 ASCII 名最省事。
+    """
+    renamed = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in filenames + dirnames:
+            if name.isascii():
+                continue
+            src = os.path.join(dirpath, name)
+            stem, ext = os.path.splitext(name)
+            # 保留可读的 ASCII 前缀 + 哈希后缀，避免重名
+            ascii_stem = "".join(c for c in stem if c.isascii() and c.isalnum()) or "file"
+            digest = hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
+            new_name = f"{ascii_stem}-{digest}{ext}"
+            dst = os.path.join(dirpath, new_name)
+            if os.path.exists(dst):
+                continue
+            try:
+                os.rename(src, dst)
+                renamed.append((name, new_name))
+            except OSError:
+                pass
+    return renamed
 
 
 def dir_size(path):
@@ -266,7 +298,16 @@ def main():
     if os.path.isfile(xls):
         shutil.copy2(xls, os.path.join(out, "Feature-iOS.xls"))
 
-    # ---- 6. 校验 ----
+    # ---- 6. 非 ASCII 文件名净化（跨平台打包/解压编码安全）----
+    renamed = sanitize_names(out)
+    if renamed:
+        ok(f"已重命名 {len(renamed)} 个非 ASCII 文件名为 ASCII")
+        for old, new in renamed[:5]:
+            info(f"  {old}  ->  {new}")
+    else:
+        info("无非 ASCII 文件名")
+
+    # ---- 7. 校验 ----
     final_size = dir_size(out) / 1024 / 1024
     print(f"\n{GREEN}{'':4}===== 完成 ====={RESET}")
     print(f"  原始 : {dir_size(src)/1024/1024:.1f} MB")
