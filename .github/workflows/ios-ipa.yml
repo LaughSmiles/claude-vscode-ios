@@ -201,7 +201,12 @@ jobs:
         run: |
           set -euo pipefail
           ls -la ..
-          pod install --repo-update
+          test -f ../uniapp.podspec || {
+            echo "::error::缺少 ../uniapp.podspec（Podfile 里 pod 'uniapp', :path => '..' 需要它）"
+            exit 1
+          }
+          # 不加 --repo-update：Podfile 的源已切到 CocoaPods CDN，无需 clone 整个 Specs 仓库
+          pod install
           echo "--- workspace ---"
           ls -la
 

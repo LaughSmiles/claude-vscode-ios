@@ -442,6 +442,13 @@ def main():
         xls = os.path.join(sdk_root, "Feature-iOS.xls")
         if os.path.isfile(xls):
             shutil.copy2(xls, os.path.join(out_dir, "Feature-iOS.xls"))
+        # uniapp.podspec —— Podfile 里 `pod 'uniapp', :path => '..'` 引用的是
+        # SDK 根目录的这个文件，漏掉会导致：
+        #     [!] No podspec found for `uniapp' in `..'
+        for extra_file in ("uniapp.podspec", "license.md", "readme.txt"):
+            sp = os.path.join(sdk_root, extra_file)
+            if os.path.isfile(sp):
+                shutil.copy2(sp, os.path.join(out_dir, extra_file))
         work_root = out_dir
         ok(f"工程已复制到 {out_dir}")
     else:
