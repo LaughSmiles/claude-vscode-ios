@@ -333,7 +333,7 @@ def step2_control_xml(work_root, appid):
     return path
 
 
-def step3_info_plist(work_root, appkey, bundle, name, version, build):
+def step3_info_plist(work_root, appkey, bundle, name, version, build, appid=""):
     """3+4. Info.plist: dcloud_appkey / Bundle ID / 显示名 / 版本号"""
     path = find_info_plist(work_root)
     if not path:
@@ -358,12 +358,29 @@ def step3_info_plist(work_root, appkey, bundle, name, version, build):
     plist["CFBundleDisplayName"] = name
     ok(f"CFBundleDisplayName → {name}")
 
-    # CFBundleName 也要改 —— 它是 iOS 桌面标签的 fallback，
-    # 而且 CFBundleExecutable 仍是 'HBuilder'（那是可执行文件名，不能动）。
+    # CFBundleName 也要改 —— 它是 iOS 桌面标签的 fallback
     old_cn = plist.get("CFBundleName")
     if old_cn != name:
         plist["CFBundleName"] = name
         ok(f"CFBundleName: {old_cn!r} → {name!r}")
+
+    # ---- marketChannel：SDK 模板里是占位符文字，必须填真实值 ----
+    # 官方格式：包名|应用标识|广告标识|渠道
+    # 云打包产物的实例：com.claudecode.vscode|__UNI__BA9311F|120849080608|
+    old_mc = plist.get("marketChannel")
+    if not old_mc or old_mc == D_CLOUD_MARKET_CHANNEL_TMPL:
+        plist["marketChannel"] = "%s|%s||apple" % (bundle, appid)
+        ok(f"marketChannel: {old_mc!r} → {plist['marketChannel']!r}")
+    else:
+        info(f"marketChannel 已是自定义值，保持不动: {old_mc!r}")
+
+    # ---- UILaunchImages：SDK 模板残留的一堆 Default-xxxh 启动图 ----
+    # 云打包产物里没有这两个键（旧式 Launch Images 机制，
+    # 与 UILaunchStoryboardName 冲突）。留着可能干扰启动屏选择。
+    for k in ("UILaunchImages", "UILaunchImages~ipad"):
+        if k in plist:
+            del plist[k]
+            ok(f"已移除旧式启动图键 {k}")
 
     # 版本号：5.38 用 $(MARKETING_VERSION) / $(CURRENT_PROJECT_VERSION)
     old_v = plist.get("CFBundleShortVersionString")
@@ -384,8 +401,13 @@ def step3_info_plist(work_root, appkey, bundle, name, version, build):
     return path
 
 
-def step4_pbxproj(work_root, bundle, version, build):
-    """4b. project.pbxproj: PRODUCT_BUNDLE_IDENTIFIER / MARKETING_VERSION / CURRENT_PROJECT_VERSION"""
+def step4_pbxproj(work_root, bundle, version, build, exec_name=""):
+    """
+    4b. project.pbxproj:
+        PRODUCT_BUNDLE_IDENTIFIER / MARKETING_VERSION / CURRENT_PROJECT_VERSION
+        PRODUCT_NAME（可执行文件名）
+        dclogo → dcloud_logo（启动画面图片资源改名）
+    """
     path = find_pbxproj(work_root)
     if not path:
         warn("未找到 project.pbxproj")
@@ -412,6 +434,36 @@ def step4_pbxproj(work_root, bundle, version, build):
         r"\g<1>%s;" % build,
         content,
     )
+
+    # ---- PRODUCT_NAME：可执行文件名 ----
+    # SDK 模板是 PRODUCT_NAME = "$(TARGET_NAME)"，target 名叫 HBuilder，
+    # 于是可执行文件叫 HBuilder、.app 叫 HBuilder.app、
+    # Info.plist 的 CFBundleExecutable 展开成 'HBuilder'。
+    # DCloud runtime 的启动页会据此显示 'HBuilder'。
+    # 云打包产物的 CFBundleExecutable 是 'UNIBA9311F'（appid 去掉下划线），
+    # 这里照抄云打包的做法。
+    # ⚠️ 只改 PRODUCT_NAME，不改 target 名 —— target 名被
+    #    -scheme HBuilder / Pods-HBuilder.target 引用，改了会挂。
+    if exec_name:
+        content, n = re.subn(
+            r'(PRODUCT_NAME\s*=\s*)"?\$\(TARGET_NAME\)"?;',
+            r'\g<1>"%s";' % exec_name,
+            content,
+        )
+        if n:
+            ok(f"pbxproj PRODUCT_NAME → {exec_name}"
+               f"（{n} 处；CFBundleExecutable / 可执行文件名随之改变）")
+        else:
+            warn("pbxproj 未找到 PRODUCT_NAME = $(TARGET_NAME)")
+
+    # ---- dclogo → dcloud_logo ----
+    # DCloud runtime 画启动页时找的是 dcloud_logo@2x.png / dcloud_logo@3x.png，
+    # 找不到就用内置的 DCloud 绿 H 标志 + 'HBuilder' 兜底。
+    # 云打包产物里就是 dcloud_logo@2x/@3x.png（内容 = 用户的 App 图标）。
+    if "dclogo@" in content:
+        content = content.replace("dclogo@", "dcloud_logo@")
+        ok("pbxproj 资源名 dclogo@ → dcloud_logo@")
+
     if content == before:
         info("pbxproj 未发现需替换的键（可能已手动配置过）")
     else:
@@ -497,6 +549,9 @@ def step5_icons(work_root, icons_dir):
 # LaunchScreen.storyboard 里 imageView 的约束是 width=81 height=81（pt），
 # 所以 @2x 需要 162px、@3x 需要 243px。
 LAUNCH_LOGO_PT = 81
+
+# SDK 模板里 marketChannel 的占位符文字，必须替换成真实值
+D_CLOUD_MARKET_CHANNEL_TMPL = "按照文档格式配置对应的值"
 
 # DCloud 在这些文件里留下的品牌字样
 DLOUD_BRAND_TEXTS = ("HBuilder Hello", "HBuilder 你好", "HBuilder")
@@ -751,6 +806,14 @@ def step6_branding(work_root, app_name, icons_dir):
         warn("未在 storyboard 中找到 DCloud 文字")
 
     # ---- ③ 启动画面的 DCloud logo → 我们的图标 ----
+    #
+    # ⚠️ 关键：文件名必须叫 **dcloud_logo**（不是 dclogo）。
+    # DCloud runtime 画自己的启动页时找的是 bundle 里的
+    #   dcloud_logo@2x.png / dcloud_logo@3x.png
+    # 找不到就用**内置的 DCloud 绿 H 标志 + 'HBuilder' 文字**兜底
+    # —— 这正是「启动界面还是 HBuilder 的」的成因。
+    # 云打包产物里就是 dcloud_logo@2x/@3x.png（内容 = 用户的 App 图标，
+    # md5 与 AppIcon60x60@2x.png 完全相同）。
     src_1024 = os.path.join(icons_dir, "1024x1024.png") if icons_dir else ""
     logos = glob.glob(os.path.join(work_root, "**", "dclogo@*.png"), recursive=True)
     logos = [p for p in logos if "Pods" not in p and "UTSPlugins-Sample" not in p]
@@ -762,11 +825,32 @@ def step6_branding(work_root, app_name, icons_dir):
         for p in logos:
             scale = 3 if p.endswith("@3x.png") else 2
             size = LAUNCH_LOGO_PT * scale
-            tool = _resize_png(src_1024, p, size)
+            new_path = os.path.join(os.path.dirname(p), p.replace("dclogo@", "dcloud_logo@"))
+            tool = _resize_png(src_1024, new_path, size)
+            if os.path.abspath(new_path) != os.path.abspath(p):
+                os.remove(p)
             ok(
-                f"启动 logo 已替换 → {os.path.relpath(p, work_root)} "
+                f"启动 logo → {os.path.relpath(new_path, work_root)} "
                 f"({size}×{size}, {tool})"
             )
+
+    # storyboard 里的 image 引用也要跟着改名
+    for pat in ("LaunchScreen.storyboard", "LaunchScreenAD.storyboard"):
+        for p in glob.glob(os.path.join(work_root, "**", pat), recursive=True):
+            if "Pods" in p or "UTSPlugins-Sample" in p:
+                continue
+            if ".framework" in p or ".bundle" in p:
+                continue
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read()
+            except Exception:
+                continue
+            if 'image="dclogo.png"' in txt:
+                txt = txt.replace('image="dclogo.png"', 'image="dcloud_logo.png"')
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(txt)
+                info(f"    storyboard 图片引用 → dcloud_logo.png  ({os.path.relpath(p, work_root)})")
 
     # ---- ④ 版本不一致弹窗的文案（DCloud → 中性文案）----
     msgs = {
@@ -919,14 +1003,20 @@ def main():
     step(2, total, "改写 control.xml 的 appid")
     step2_control_xml(work_root, args.appid)
 
-    step(3, total, "写入 Info.plist（dcloud_appkey / 显示名）")
+    step(3, total, "写入 Info.plist（dcloud_appkey / 显示名 / marketChannel）")
     step3_info_plist(
         work_root, args.appkey, args.bundle,
-        args.name or "UniApp", args.version, args.build,
+        args.name or "UniApp", args.version, args.build, args.appid,
     )
 
-    step(4, total, "同步 project.pbxproj（BundleID / 版本号）")
-    step4_pbxproj(work_root, args.bundle, args.version, args.build)
+    # 可执行文件名：照抄云打包的做法 —— appid 去掉下划线
+    #   __UNI__BA9311F  →  UNIBA9311F
+    # SDK 模板下 PRODUCT_NAME = $(TARGET_NAME) = HBuilder，
+    # 会让 DCloud runtime 的启动页显示 'HBuilder'。
+    exec_name = re.sub(r"[^A-Za-z0-9]", "", args.appid) or ""
+
+    step(4, total, "同步 project.pbxproj（BundleID / 版本号 / 可执行名）")
+    step4_pbxproj(work_root, args.bundle, args.version, args.build, exec_name)
 
     step(5, total, "替换应用图标")
     if args.icons:
