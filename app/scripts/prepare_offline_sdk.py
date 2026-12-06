@@ -42,6 +42,7 @@ import os
 import plistlib
 import re
 import shutil
+import subprocess
 import sys
 
 GREEN = "\033[32m"
@@ -328,6 +329,13 @@ def step3_info_plist(work_root, appkey, bundle, name, version, build):
     plist["CFBundleDisplayName"] = name
     ok(f"CFBundleDisplayName → {name}")
 
+    # CFBundleName 也要改 —— 它是 iOS 桌面标签的 fallback，
+    # 而且 CFBundleExecutable 仍是 'HBuilder'（那是可执行文件名，不能动）。
+    old_cn = plist.get("CFBundleName")
+    if old_cn != name:
+        plist["CFBundleName"] = name
+        ok(f"CFBundleName: {old_cn!r} → {name!r}")
+
     # 版本号：5.38 用 $(MARKETING_VERSION) / $(CURRENT_PROJECT_VERSION)
     old_v = plist.get("CFBundleShortVersionString")
     old_b = plist.get("CFBundleVersion")
@@ -453,6 +461,281 @@ def step5_icons(work_root, icons_dir):
             ok(f"已替换 {n} 个老式图标 → {os.path.relpath(icon_dir, work_root)}/")
 
 
+# ---------------------------------------------------------------------------
+# 第六步：清除 DCloud 品牌残留（显示名 / 启动画面）
+# ---------------------------------------------------------------------------
+
+# LaunchScreen.storyboard 里 imageView 的约束是 width=81 height=81（pt），
+# 所以 @2x 需要 162px、@3x 需要 243px。
+LAUNCH_LOGO_PT = 81
+
+# DCloud 在这些文件里留下的品牌字样
+DLOUD_BRAND_TEXTS = ("HBuilder Hello", "HBuilder 你好", "HBuilder")
+
+# 版本不一致弹窗的原文案（DCloud 的）
+DLOUD_VERSION_MSG = re.compile(
+    r'("E"\s*=\s*")[^"]*(")', re.DOTALL
+)
+
+
+def _iter_lproj_dirs(work_root, only_under=None):
+    """
+    所有 .lproj 目录。
+
+    only_under 非空时，只返回该目录**之下**的 .lproj
+    （用来避免误伤三方 framework 自带的本地化文件）。
+    """
+    out = []
+    for p in glob.glob(os.path.join(work_root, "**", "*.lproj"), recursive=True):
+        if not os.path.isdir(p):
+            continue
+        if "Pods" in p or "UTSPlugins-Sample" in p or "HBuilder-uniPluginDemo" in p:
+            continue
+        # 三方 framework / bundle 自带的本地化文件不能动
+        if ".framework" in p or ".bundle" in p:
+            continue
+        if only_under and not _is_under(p, only_under):
+            continue
+        out.append(p)
+    return out
+
+
+def _is_under(path, parent):
+    try:
+        return os.path.commonpath([os.path.abspath(path), os.path.abspath(parent)]) == os.path.abspath(parent)
+    except ValueError:
+        return False
+
+
+def _read_text_auto(path):
+    """
+    读可能是 UTF-16 / UTF-8 / GBK 的文本，返回 (text, encoding)。
+
+    注意探测顺序：**不能**先试无 BOM 的 utf-16 —— 偶数字节的 UTF-8 文件
+    会被 utf-16 成功「解码」成乱码而不报错，导致后面的正则全部匹配不上。
+    必须先看 BOM，再按 UTF-8 strict 试。
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+
+    # ① BOM 优先
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            return raw.decode("utf-16"), "utf-16"
+        except UnicodeError:
+            pass
+    if raw[:3] == b"\xef\xbb\xbf":
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeError:
+            pass
+
+    # ② UTF-8 strict（绝大多数 .strings 都是这个）
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+
+    # ③ 无 BOM 的 UTF-16
+    if len(raw) % 2 == 0:
+        for enc in ("utf-16-le", "utf-16-be"):
+            try:
+                return raw.decode(enc), enc
+            except UnicodeError:
+                continue
+
+    # ④ GBK
+    try:
+        return raw.decode("gbk"), "gbk"
+    except UnicodeDecodeError:
+        pass
+
+    return raw.decode("utf-8", "replace"), "utf-8"
+
+
+def _write_text_auto(path, text, enc):
+    if enc.startswith("utf-16"):
+        data = text.encode("utf-16")          # 带 BOM，.strings 的常规格式
+    elif enc == "utf-8-sig":
+        data = text.encode("utf-8-sig")
+    else:
+        data = text.encode(enc, "replace")
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def _resize_png(src, dst, size):
+    """
+    把 src 缩放成 size×size 写入 dst。
+    优先 PIL（Windows 本地 / 装了 pillow 的 runner），其次 macOS 自带 sips，
+    都没有就原样复制（iOS 会自己缩放显示，只是文件大一点）。
+    返回使用的工具名。
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(src) as im:
+            im = im.convert("RGBA").resize((size, size), Image.LANCZOS)
+            im.save(dst, "PNG")
+        return "PIL"
+    except Exception:
+        pass
+
+    if shutil.which("sips"):
+        try:
+            r = subprocess.run(
+                ["sips", "-Z", str(size), src, "--out", dst],
+                capture_output=True,
+                timeout=60,
+            )
+            if r.returncode == 0 and os.path.isfile(dst):
+                return "sips"
+        except Exception:
+            pass
+
+    shutil.copy2(src, dst)
+    return "copy(未缩放)"
+
+
+def _patch_storyboard(path, app_name):
+    """把 storyboard 里 DCloud 的文字替换成应用名。返回是否改到。"""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+    except Exception:
+        return False
+
+    before = content
+    for brand in DLOUD_BRAND_TEXTS:
+        content = content.replace(
+            'text="%s"' % brand, 'text="%s"' % app_name
+        )
+    if content != before:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return True
+    return False
+
+
+def step6_branding(work_root, app_name, icons_dir):
+    """
+    6. 清除 DCloud 品牌残留
+
+    SDK 自带三样东西会让你的 App 看起来还是「HBuilder 你好」：
+
+    ① <lang>.lproj/InfoPlist.strings
+         CFBundleDisplayName="HBuilder 你好";
+       → iOS 在中文系统下优先读本地化字符串，会**盖掉** Info.plist 里
+         我们写的 CFBundleDisplayName。表现：桌面图标下面写着 HBuilder 你好。
+
+    ② LaunchScreen.storyboard
+         <imageView image="dclogo.png">  +  <label text="HBuilder Hello">
+       → 启动界面显示 DCloud 的 logo 和文字。
+
+    ③ dclogo@2x.png / dclogo@3x.png
+       → 启动界面那张 DCloud 官方 logo 的图片本体。
+
+    处理方式：
+       - 删除所有 <lang>.lproj/InfoPlist.strings（iOS 回落到 Info.plist 的值）
+       - 删除所有 <lang>.lproj/LaunchScreen.strings（iOS 回落到 storyboard 的值）
+       - storyboard 的 text 换成应用名
+       - dclogo 图片换成我们自己的图标（缩放到 81pt@2x/@3x）
+    """
+    # ---- ① 删除本地化的 InfoPlist.strings / LaunchScreen.strings ----
+    # 只处理主 target 源码目录（Info.plist 所在目录）下的，
+    # 三方 framework 自带的 .lproj 一律不动。
+    info_plist = find_info_plist(work_root)
+    main_src = os.path.dirname(info_plist) if info_plist else None
+    if main_src:
+        info(f"主工程源码目录: {os.path.relpath(main_src, work_root)}")
+    removed = []
+    for lproj in _iter_lproj_dirs(work_root, only_under=main_src):
+        for fn in ("InfoPlist.strings", "LaunchScreen.strings"):
+            p = os.path.join(lproj, fn)
+            if os.path.isfile(p):
+                os.remove(p)
+                removed.append(os.path.relpath(p, work_root))
+    if removed:
+        ok(f"已删除本地化覆盖文件 {len(removed)} 个：")
+        for r in removed:
+            info(f"    {r}")
+    else:
+        info("未发现 InfoPlist.strings / LaunchScreen.strings")
+
+    # ---- ② storyboard 的文字 ----
+    patched = []
+    for pat in ("LaunchScreen.storyboard", "LaunchScreenAD.storyboard"):
+        for p in glob.glob(
+            os.path.join(work_root, "**", pat), recursive=True
+        ):
+            if "Pods" in p or "UTSPlugins-Sample" in p:
+                continue
+            if ".framework" in p or ".bundle" in p:
+                continue
+            if main_src and not _is_under(p, main_src):
+                continue
+            if _patch_storyboard(p, app_name):
+                patched.append(os.path.relpath(p, work_root))
+    if patched:
+        ok(f"启动界面文字 → {app_name}（{len(patched)} 个 storyboard）")
+        for r in patched:
+            info(f"    {r}")
+    else:
+        warn("未在 storyboard 中找到 DCloud 文字")
+
+    # ---- ③ 启动画面的 DCloud logo → 我们的图标 ----
+    src_1024 = os.path.join(icons_dir, "1024x1024.png") if icons_dir else ""
+    logos = glob.glob(os.path.join(work_root, "**", "dclogo@*.png"), recursive=True)
+    logos = [p for p in logos if "Pods" not in p and "UTSPlugins-Sample" not in p]
+    if not logos:
+        warn("未找到 dclogo@*.png（启动画面可能不含 DCloud logo）")
+    elif not os.path.isfile(src_1024):
+        warn(f"缺少 1024x1024.png，跳过启动 logo 替换: {src_1024}")
+    else:
+        for p in logos:
+            scale = 3 if p.endswith("@3x.png") else 2
+            size = LAUNCH_LOGO_PT * scale
+            tool = _resize_png(src_1024, p, size)
+            ok(
+                f"启动 logo 已替换 → {os.path.relpath(p, work_root)} "
+                f"({size}×{size}, {tool})"
+            )
+
+    # ---- ④ 版本不一致弹窗的文案（DCloud → 中性文案）----
+    msgs = {
+        "zh": "本应用由 Claude VSCode 编译，手机端 SDK 版本为 %@。版本不一致可能造成应用异常。",
+        "en": "This application is compiled with %@, and the mobile SDK version is %@. "
+              "A mismatched version may cause an application exception.",
+    }
+    n = 0
+    for lproj in _iter_lproj_dirs(work_root, only_under=main_src):
+        p = os.path.join(lproj, "Localizable.strings")
+        if not os.path.isfile(p):
+            continue
+        text, enc = _read_text_auto(p)
+        if "HBuilderX" not in text:
+            continue
+        msg = msgs["zh"] if _has_cjk(text) else msgs["en"]
+        new_text, cnt = DLOUD_VERSION_MSG.subn(
+            lambda m: m.group(1) + msg + m.group(2), text, count=1
+        )
+        if cnt:
+            _write_text_auto(p, new_text, enc)
+            n += 1
+            info(f"    版本弹窗文案 → {os.path.relpath(p, work_root)}")
+    if n:
+        ok(f"版本不一致弹窗文案已替换 {n} 处")
+    else:
+        info("未找到 DCloud 版本弹窗文案（可能已被 ignoreVersion 屏蔽）")
+
+
+def _has_cjk(text):
+    for ch in text:
+        if "\u4e00" <= ch <= "\u9fff":
+            return True
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser(description="改造 DCloud iOS 离线 SDK 工程")
     ap.add_argument("--sdk", required=True, help="离线 SDK 根目录（含 HBuilder-Hello/ 与 SDK/）")
@@ -467,7 +750,7 @@ def main():
     ap.add_argument("--out", default="", help="输出目录（默认原地改）")
     args = ap.parse_args()
 
-    total = 5
+    total = 6
     print(f"\n{'':4}===== DCloud iOS 离线 SDK 改造 =====")
     print(f"  SDK      : {args.sdk}")
     print(f"  appid    : {args.appid}")
@@ -532,6 +815,11 @@ def main():
         step5_icons(work_root, os.path.abspath(args.icons))
     else:
         info("未指定 --icons，跳过")
+
+    step(6, total, "清除 DCloud 品牌残留（显示名 / 启动画面）")
+    step6_branding(
+        work_root, args.name or "UniApp", os.path.abspath(args.icons) if args.icons else ""
+    )
 
     print(f"\n{GREEN}{'':4}===== 改造完成 ====={RESET}")
     print(f"  Xcode 工程: {os.path.join(hello_dir, 'HBuilder-Hello.xcodeproj')}")
