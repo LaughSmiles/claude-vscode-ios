@@ -274,7 +274,22 @@ def step1_resources(resources_dir, work_root, appid):
 
 
 def step2_control_xml(work_root, appid):
-    """2. control.xml 的 appid"""
+    """
+    2. control.xml：改 appid，并关掉 DCloud 的调试开关
+
+    ⚠️ debug="true" 是【必须去掉】的：
+      SDK 原文件是 <HBuilder debug="true" version="...">
+      DCloud runtime 读到 debug="true" 就判定为**调试包**，走调试分支，
+      启动时先绘制它自己那张 splash（DCloud 绿色 H 标志 + "HBuilder" 字样），
+      之后才切到正常的 uni-app 启动页（你的图标 + 你的 App 名）。
+
+      官方文档《iOS 原生工程配置 · 如何用离线打包工程制作自定义调试基座》原文：
+        「在打包原生工程里找到 control.xml 文件，在 HBuilder 节点里查看是否有这 2 个：
+          debug="true" syncDebug="true" 配置
+          （注意——打 AppStore 包的时候，这个配置需要去掉，否则会导致热更新失败！）」
+
+      社区 issue（dcloudio/uni-app#3831）也确认：正式包 debug 参数应设为 false。
+    """
     path = find_control_xml(work_root)
     if not path:
         warn("未找到 control.xml")
@@ -298,9 +313,23 @@ def step2_control_xml(work_root, appid):
     if content == before:
         warn("control.xml 中未匹配到 appid 字段，请人工检查")
 
+    # ---- 关掉调试开关（debug / syncDebug）----
+    debug_fixed = []
+    for attr in ("debug", "syncDebug"):
+        new_content, n = re.subn(
+            r'(%s=")true(")' % attr, r"\g<1>false\g<2>", content
+        )
+        if n:
+            content = new_content
+            debug_fixed.append(f"{attr}=false")
+
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
     ok(f"control.xml appid → {appid}   ({os.path.relpath(path, work_root)})")
+    if debug_fixed:
+        ok(f"control.xml 调试开关已关闭: {', '.join(debug_fixed)}")
+    else:
+        info("control.xml 未发现 debug/syncDebug=\"true\"（本身已是正式包模式）")
     return path
 
 
