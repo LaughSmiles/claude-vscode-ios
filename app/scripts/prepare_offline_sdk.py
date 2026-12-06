@@ -617,6 +617,34 @@ def _patch_storyboard(path, app_name):
     return False
 
 
+def _patch_info_plist_strings(path, app_name):
+    """把 InfoPlist.strings 里的 CFBundleDisplayName 改成应用名。"""
+    text, enc = _read_text_auto(path)
+    new = re.sub(
+        r'(CFBundleDisplayName\s*=\s*")[^"]*(")',
+        lambda m: m.group(1) + app_name + m.group(2),
+        text,
+    )
+    if new == text:
+        return False
+    _write_text_auto(path, new, enc)
+    return True
+
+
+def _patch_launch_strings(path, app_name):
+    """把 LaunchScreen.strings 里的 "text" 改成应用名。"""
+    text, enc = _read_text_auto(path)
+    new = re.sub(
+        r'("text"\s*=\s*")[^"]*(")',
+        lambda m: m.group(1) + app_name + m.group(2),
+        text,
+    )
+    if new == text:
+        return False
+    _write_text_auto(path, new, enc)
+    return True
+
+
 def step6_branding(work_root, app_name, icons_dir):
     """
     6. 清除 DCloud 品牌残留
@@ -641,26 +669,36 @@ def step6_branding(work_root, app_name, icons_dir):
        - storyboard 的 text 换成应用名
        - dclogo 图片换成我们自己的图标（缩放到 81pt@2x/@3x）
     """
-    # ---- ① 删除本地化的 InfoPlist.strings / LaunchScreen.strings ----
+    # ---- ① 改写本地化的 CFBundleDisplayName / 启动画面文字 ----
+    #
+    # ⚠️ 这里**不能删文件** —— pbxproj 的 Resources build phase 引用了它们：
+    #     path = "zh-Hans.lproj/InfoPlist.strings";
+    #     path = "en.lproj/InfoPlist.strings";
+    # 删掉文件而不同步改 pbxproj，xcodebuild 会报：
+    #     error: Build input file cannot be found: '.../zh-Hans.lproj/InfoPlist.strings'
+    # 所以改成**原地改写值**，pbxproj 的引用保持有效。
+    #
     # 只处理主 target 源码目录（Info.plist 所在目录）下的，
     # 三方 framework 自带的 .lproj 一律不动。
     info_plist = find_info_plist(work_root)
     main_src = os.path.dirname(info_plist) if info_plist else None
     if main_src:
         info(f"主工程源码目录: {os.path.relpath(main_src, work_root)}")
-    removed = []
+
+    patched_strings = []
     for lproj in _iter_lproj_dirs(work_root, only_under=main_src):
-        for fn in ("InfoPlist.strings", "LaunchScreen.strings"):
-            p = os.path.join(lproj, fn)
-            if os.path.isfile(p):
-                os.remove(p)
-                removed.append(os.path.relpath(p, work_root))
-    if removed:
-        ok(f"已删除本地化覆盖文件 {len(removed)} 个：")
-        for r in removed:
+        ip = os.path.join(lproj, "InfoPlist.strings")
+        if os.path.isfile(ip) and _patch_info_plist_strings(ip, app_name):
+            patched_strings.append(os.path.relpath(ip, work_root))
+        lp = os.path.join(lproj, "LaunchScreen.strings")
+        if os.path.isfile(lp) and _patch_launch_strings(lp, app_name):
+            patched_strings.append(os.path.relpath(lp, work_root))
+    if patched_strings:
+        ok(f"本地化显示名 → {app_name}（{len(patched_strings)} 个 .strings）")
+        for r in patched_strings:
             info(f"    {r}")
     else:
-        info("未发现 InfoPlist.strings / LaunchScreen.strings")
+        warn("未找到需要改写的本地化显示名文件")
 
     # ---- ② storyboard 的文字 ----
     patched = []
@@ -734,6 +772,57 @@ def _has_cjk(text):
         if "\u4e00" <= ch <= "\u9fff":
             return True
     return False
+
+
+def _verify_pbxproj_inputs(work_root, main_src):
+    """
+    自检：pbxproj 里引用了、但磁盘上不存在的文件 → xcodebuild 一定会失败。
+
+    背景：曾因为删掉 zh-Hans.lproj/InfoPlist.strings（pbxproj 引用着它）
+    导致 xcodebuild 报：
+        error: Build input file cannot be found: '.../zh-Hans.lproj/InfoPlist.strings'
+    这个自检能在提交 CI 之前就把它拦下来。
+    """
+    pbx = find_pbxproj(work_root)
+    if not pbx:
+        warn("未找到 project.pbxproj，跳过输入文件自检")
+        return
+    with open(pbx, "r", encoding="utf-8", errors="replace") as f:
+        content = f.read()
+
+    # 只关心带子目录的相对路径（如 zh-Hans.lproj/InfoPlist.strings）
+    # pbxproj 里路径有两种写法：带引号和不带引号，两种都要抓
+    paths = set(re.findall(r'path\s*=\s*"([^"/][^"]*/[^"]+)"', content))
+    paths |= set(
+        re.findall(r'path\s*=\s*([A-Za-z0-9_.\-]+/[A-Za-z0-9_./\-]+)\s*;', content)
+    )
+
+    # pbxproj 里的 path 是相对于「所在 group」解析的，实测能落地的基准目录：
+    #   main_src                      → HBuilder-Hello/HBuilder-Hello/   （zh-Hans.lproj/xxx.strings）
+    #   dirname(dirname(pbxproj))     → HBuilder-Hello/                   （../SDK/Libs/xxx.a、HBuilder/xxx.entitlements）
+    #   dirname(pbxproj)              → HBuilder-Hello.xcodeproj/
+    bases = []
+    for b in (main_src, os.path.dirname(os.path.dirname(pbx)), os.path.dirname(pbx)):
+        if b and b not in bases:
+            bases.append(b)
+
+    missing = []
+    for rel in sorted(paths):
+        found = False
+        for base in bases:
+            if os.path.exists(os.path.join(base, rel.replace("/", os.sep))):
+                found = True
+                break
+        if not found:
+            missing.append(rel)
+
+    if missing:
+        bad(f"pbxproj 引用了 {len(missing)} 个不存在的文件：")
+        for m in missing:
+            info(f"    {m}")
+        info(f"    搜索基准目录: {', '.join(os.path.relpath(b, work_root) for b in bases)}")
+        sys.exit(1)
+    ok(f"pbxproj 输入文件自检通过（{len(paths)} 个带路径的引用全部存在）")
 
 
 def main():
@@ -820,6 +909,11 @@ def main():
     step6_branding(
         work_root, args.name or "UniApp", os.path.abspath(args.icons) if args.icons else ""
     )
+
+    # 自检：pbxproj 引用的文件必须都存在，否则 xcodebuild 必挂
+    _info_plist = find_info_plist(work_root)
+    _main_src = os.path.dirname(_info_plist) if _info_plist else None
+    _verify_pbxproj_inputs(work_root, _main_src)
 
     print(f"\n{GREEN}{'':4}===== 改造完成 ====={RESET}")
     print(f"  Xcode 工程: {os.path.join(hello_dir, 'HBuilder-Hello.xcodeproj')}")
